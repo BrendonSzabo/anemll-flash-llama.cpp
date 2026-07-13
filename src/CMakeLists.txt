@@ -23,12 +23,12 @@ add_library(llama
             llama-impl.cpp
             llama-io.cpp
             llama-kv-cache.cpp
-            llama-kv-cache-iswa.cpp
+#            llama-kv-cache-iswa.cpp  # FIXME
             llama-kv-cache-dsa.cpp
             llama-kv-cache-dsv4.cpp
             llama-memory.cpp
             llama-memory-hybrid.cpp
-            llama-memory-hybrid-iswa.cpp
+#            llama-memory-hybrid-iswa.cpp  # FIXME
             llama-memory-recurrent.cpp
             llama-mmap.cpp
             llama-model-loader.cpp
@@ -56,7 +56,6 @@ add_library(llama
             models/chatglm.cpp
             models/codeshell.cpp
             models/cogvlm.cpp
-            models/cohere2-anemll-iswa.cpp
             models/cohere2.cpp
             models/cohere2moe.cpp
             models/command-r.cpp
@@ -82,13 +81,10 @@ add_library(llama
             models/falcon.cpp
             models/gemma-embedding.cpp
             models/gemma.cpp
-            models/gemma2-anemll-iswa.cpp
             models/gemma2.cpp
             models/gemma3.cpp
-            models/gemma3n-anemll-iswa.cpp
             models/gemma3n.cpp
             models/gemma4-assistant.cpp
-            models/gemma4-iswa.cpp
             models/gemma4.cpp
             models/glm-dsa.cpp
             models/glm4-moe.cpp

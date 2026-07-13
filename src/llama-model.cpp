@@ -246,6 +246,11 @@ struct llama_flash_moe_sparse_mapping {
     void * addr = nullptr;
     size_t size = 0;
 };
+
+struct llama_flash_moe_sidecar_manifest_summary {
+    uint64_t bytes_all_layers_per_slot = 0;
+    int32_t  layer_count = 0;
+};
 #include <string>
 #include <vector>
 

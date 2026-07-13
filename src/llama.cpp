@@ -46,27 +46,18 @@ const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_ty
     GGML_ABORT("fatal error");
 }
 
-struct llama_device_memory_data {
-    int64_t total;
-    int64_t free;
-    llama_memory_breakdown_data mb;
-};
-
-static bool llama_project_host_buffers_to_unified_device(const std::vector<ggml_backend_dev_t> & devs) {
+static bool llama_project_host_buffers_to_unified_device(const std::vector<llama_device> & devs) {
     if (devs.size() != 1) {
         return false;
     }
 
     ggml_backend_dev_props props;
-    ggml_backend_dev_get_props(devs[0], &props);
+    ggml_backend_dev_get_props(devs[0].dev, &props);
 
     if (props.type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return true;
     }
 
-    // Metal on Apple Silicon reports a GPU device here even though the backend is
-    // drawing from unified memory. In that case host-backed routed banks and device
-    // buffers still compete for the same physical pool, so they must both count for --fit.
     return props.caps.buffer_from_host_ptr && !props.caps.host_buffer;
 }
 
@@ -129,7 +120,7 @@ static std::vector<llama_device_memory_data> llama_get_device_memory_data(
             continue;
         }
         for (size_t i = 0; i < ret.size(); i++) {
-            if (model->devices[i] == dev) {
+            if (model->devices[i].dev == dev) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
@@ -143,7 +134,7 @@ static std::vector<llama_device_memory_data> llama_get_device_memory_data(
     for (size_t i = 0; i < ret.size(); i++) {
         size_t free;
         size_t total;
-        ggml_backend_dev_memory(model->devices[i], &free, &total);
+        ggml_backend_dev_memory(model->devices[i].dev, &free, &total);
 
         // devices can return 0 bytes for free and total memory if they do not
         // have any to report. in this case, we will use the host memory as a fallback
@@ -159,12 +150,13 @@ static std::vector<llama_device_memory_data> llama_get_device_memory_data(
         ret[i].total = total;
     }
 
-    devs           = model->devices;
-    hp_ngl         = model->hparams.n_layer;
+    devs.resize(model->devices.size());
+    for (size_t i = 0; i < model->devices.size(); i++) {
+        devs[i] = model->devices[i].dev;
+    }
+    hp_ngl         = model->hparams.n_layer();
     hp_n_ctx_train = model->hparams.n_ctx_train;
     hp_n_expert    = model->hparams.n_expert;
-
-    llama_memory_breakdown_print(ctx); // goes to debug log
 
     llama_free(ctx);
     llama_model_free(model);
@@ -767,6 +759,12 @@ static void llama_params_fit_impl(
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
 }
+
+enum llama_params_fit_status {
+    LLAMA_PARAMS_FIT_STATUS_SUCCESS = 0,
+    LLAMA_PARAMS_FIT_STATUS_FAILURE = 1,
+    LLAMA_PARAMS_FIT_STATUS_ERROR   = 2,
+};
 
 enum llama_params_fit_status llama_params_fit(
         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,

@@ -48,7 +48,17 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#ifdef _WIN32
+#include <io.h>
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+static ssize_t pread(int fd, void * buf, size_t count, off_t offset) {
+    (void)fd; (void)buf; (void)count; (void)offset;
+    return -1;
+}
+#else
 #include <unistd.h>
+#endif
 
 //
 // llama_context
@@ -5614,7 +5624,7 @@ private:
         read_pool.completed_generation = 0;
         read_pool.workers.reserve(n_workers);
         for (size_t idx = 0; idx < n_workers; ++idx) {
-            read_pool.workers.emplace_back([this, idx]() {
+            read_pool.workers.emplace_back([this, idx, n_workers]() {
                 int my_generation = 0;
                 while (true) {
                     pread_task * tasks = nullptr;
@@ -8200,6 +8210,11 @@ private:
         uint64_t unique_experts = 0;
         uint64_t hit_experts = 0;
         uint64_t miss_experts = 0;
+        uint64_t l1_hit_experts = 0;
+        uint64_t l1_miss_experts = 0;
+        uint64_t l1_promotions = 0;
+        uint64_t l1_promotion_bytes = 0;
+        uint64_t l1_promotion_us = 0;
         uint64_t max_refs_per_expert = 0;
         uint64_t max_tokens_per_expert = 0;
         uint64_t bytes_loaded = 0;

@@ -1477,6 +1477,16 @@ llama_memory_status llama_kv_cache_dsv4_raw_context::get_status() const {
     return status;
 }
 
+uint32_t llama_kv_cache_dsv4_raw_context::get_ubatch_index() const {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+    return uint32_t(i_next);
+}
+
+uint32_t llama_kv_cache_dsv4_raw_context::get_ubatch_count() const {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+    return uint32_t(ubatches.size());
+}
+
 const llama_ubatch & llama_kv_cache_dsv4_raw_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
@@ -1731,6 +1741,16 @@ const llama_ubatch & llama_kv_cache_dsv4_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+uint32_t llama_kv_cache_dsv4_context::get_ubatch_index() const {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+    return uint32_t(i_next);
+}
+
+uint32_t llama_kv_cache_dsv4_context::get_ubatch_count() const {
+    assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+    return uint32_t(ubatches.size());
 }
 
 const llama_kv_cache_dsv4_raw_context * llama_kv_cache_dsv4_context::get_raw() const {

@@ -536,12 +536,6 @@ struct llama_layer {
     struct ggml_tensor * indexer_compressor_kv   = nullptr;
     struct ggml_tensor * indexer_compressor_gate = nullptr;
     struct ggml_tensor * indexer_compressor_norm = nullptr;
-    struct ggml_tensor * hc_attn_base            = nullptr;
-    struct ggml_tensor * hc_attn_fn              = nullptr;
-    struct ggml_tensor * hc_attn_scale           = nullptr;
-    struct ggml_tensor * hc_ffn_base             = nullptr;
-    struct ggml_tensor * hc_ffn_fn               = nullptr;
-    struct ggml_tensor * hc_ffn_scale            = nullptr;
 
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;

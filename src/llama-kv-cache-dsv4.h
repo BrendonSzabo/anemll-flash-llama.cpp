@@ -178,6 +178,9 @@ public:
     llama_memory_status get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    uint32_t get_ubatch_index() const override;
+    uint32_t get_ubatch_count() const override;
+
     uint32_t get_n_kv() const;
     uint32_t get_n_write() const;
 
@@ -312,6 +315,9 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+
+    uint32_t get_ubatch_index() const override;
+    uint32_t get_ubatch_count() const override;
 
     //
     // llama_kv_cache_dsv4_context specific API

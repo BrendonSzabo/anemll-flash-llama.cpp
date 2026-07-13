@@ -338,7 +338,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         n_ubatch,
         n_pad,
         filter_attn == nullptr ?
-            [&](int32_t il) { return !hparams.is_recurrent(il); }
+            [&](int32_t il) { return hparams.is_recr_impl[il] == 0; }
             : filter_attn,
         nullptr
     )),
@@ -350,7 +350,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         rs_size,
         n_seq_max,
         filter_recr == nullptr ?
-            [&](int32_t il) { return hparams.is_recurrent(il); }
+            [&](int32_t il) { return hparams.is_recr_impl[il] != 0; }
             : filter_recr
     )) {
     if (model.arch != LLM_ARCH_DEEPSEEK4) {
@@ -358,7 +358,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
     }
 
     dsv4_n_seq_max = n_seq_max;
-    dsv4_cache_layers.resize(hparams.n_layer);
+    dsv4_cache_layers.resize(hparams.n_layer());
 
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -371,7 +371,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*hparams.n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*hparams.n_layer()*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ nullptr,
                 /*.no_alloc   =*/ true,
             };
@@ -388,8 +388,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         return it->second.get();
     };
 
-    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
-        const uint32_t ratio = hparams.attn_compress_ratio[il];
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const uint32_t ratio = hparams.dsv4_compress_ratios[il];
         if (ratio == 0) {
             continue;
         }
@@ -451,8 +451,8 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
     uint32_t dsv4_prefill_alignment = 1;
     uint32_t dsv4_prefill_min_compress_ratio = 0;
     if (dsv4_compressed) {
-        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
-            const uint32_t ratio = hparams.attn_compress_ratio[il];
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            const uint32_t ratio = hparams.dsv4_compress_ratios[il];
             if (ratio == 0) {
                 continue;
             }
@@ -756,7 +756,7 @@ void llama_memory_hybrid_iswa::dsv4_clear_rows(llama_seq_id seq_id, int32_t il, 
     GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < dsv4_n_seq_max);
     GGML_ASSERT(il >= 0 && il < (int32_t) dsv4_cache_layers.size());
 
-    const uint32_t ratio = hparams.attn_compress_ratio[il];
+    const uint32_t ratio = hparams.dsv4_compress_ratios[il];
     if (ratio == 0) {
         return;
     }
@@ -773,7 +773,7 @@ void llama_memory_hybrid_iswa::dsv4_copy_rows(llama_seq_id seq_id_src, llama_seq
     GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < dsv4_n_seq_max);
     GGML_ASSERT(il >= 0 && il < (int32_t) dsv4_cache_layers.size());
 
-    const uint32_t ratio = hparams.attn_compress_ratio[il];
+    const uint32_t ratio = hparams.dsv4_compress_ratios[il];
     if (ratio == 0) {
         return;
     }
@@ -789,7 +789,7 @@ uint32_t llama_memory_hybrid_iswa::dsv4_n_state_rows(int32_t il, llama_seq_id se
     GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < dsv4_n_seq_max);
     GGML_ASSERT(il >= 0 && il < (int32_t) dsv4_cache_layers.size());
 
-    const uint32_t ratio = hparams.attn_compress_ratio[il];
+    const uint32_t ratio = hparams.dsv4_compress_ratios[il];
     if (ratio == 0) {
         return 0;
     }
@@ -834,7 +834,7 @@ void llama_memory_hybrid_iswa::dsv4_state_write(llama_io_write_i & io, llama_seq
 
     const uint32_t magic   = DSV4_COMPRESSED_KV_STATE_MAGIC;
     const uint32_t version = DSV4_COMPRESSED_KV_STATE_VERSION;
-    const uint32_t n_layer = hparams.n_layer;
+    const uint32_t n_layer = hparams.n_layer();
     const uint32_t n_seq   = seq_ids.size();
 
     io.write(&magic,   sizeof(magic));
@@ -916,7 +916,7 @@ void llama_memory_hybrid_iswa::dsv4_state_read(llama_io_read_i & io, llama_seq_i
     if (version != DSV4_COMPRESSED_KV_STATE_VERSION) {
         throw std::runtime_error("failed to restore DeepSeek V4 compressed KV cache: bad version");
     }
-    if (n_layer != hparams.n_layer || n_layer != dsv4_cache_layers.size()) {
+    if (n_layer != hparams.n_layer() || n_layer != dsv4_cache_layers.size()) {
         throw std::runtime_error("failed to restore DeepSeek V4 compressed KV cache: mismatched layer count");
     }
 

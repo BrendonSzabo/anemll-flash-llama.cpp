@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "llama-cparams.h"
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -28,16 +29,7 @@ class llama_io_write_i;
 struct llama_memory_i;
 struct llama_memory_context_i;
 
-// "memory" as in physical memory for a buffer type, in bytes
-struct llama_memory_breakdown_data {
-    size_t model   = 0; // memory allocated for the model
-    size_t context = 0; // memory allocated for the context
-    size_t compute = 0; // memory allocated for temporary compute buffers
-
-    size_t total() const {
-        return model + context + compute;
-    }
-};
+// llama_memory_breakdown_data is defined in llama-ext.h
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -86,6 +78,11 @@ struct llama_context {
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
 
+    float * get_embeddings_nextn();
+    float * get_embeddings_nextn_ith(int32_t i);
+
+    float * get_embeddings_layer_inp(uint32_t lid);
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -109,6 +106,9 @@ struct llama_context {
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
+    void set_embeddings_nextn(bool value, bool masked);
+    void set_embeddings_layer_inp(uint32_t lid, bool value);
+    void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -225,6 +225,9 @@ private:
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
+    // extract layer inputs from the graph results
+    void extract_layer_inputs(const llm_graph_result & gf_res, int n_batch);
+
     //
     // graph
     //
@@ -242,6 +245,8 @@ public:
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
         bool split_only = false, size_t * sizes = nullptr, bool allow_flash_moe_prefill = true);
+
+    void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -291,6 +296,15 @@ private:
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
+
+    // nextn embeddings output
+    buffer_view<float> embd_nextn = {nullptr, 0};
+
+    // per-layer input embeddings
+    std::vector<buffer_view<float>> embd_layer_inp;
+
+    // nextn layer offset for speculative decoding
+    int32_t nextn_layer_offset = 0;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
