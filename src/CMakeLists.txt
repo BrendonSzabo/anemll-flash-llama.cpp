@@ -52,7 +52,7 @@ add_library(llama
             models/chatglm.cpp
             models/codeshell.cpp
             models/cogvlm.cpp
-            models/cohere2-iswa.cpp
+            models/cohere2-anemll-iswa.cpp
             models/command-r.cpp
             models/dbrx.cpp
             models/deci.cpp
@@ -72,9 +72,9 @@ add_library(llama
             models/falcon.cpp
             models/gemma-embedding.cpp
             models/gemma.cpp
-            models/gemma2-iswa.cpp
+            models/gemma2-anemll-iswa.cpp
             models/gemma3.cpp
-            models/gemma3n-iswa.cpp
+            models/gemma3n-anemll-iswa.cpp
             models/gemma4-iswa.cpp
             models/glm4-moe.cpp
             models/glm4.cpp
