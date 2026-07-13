@@ -10949,16 +10949,6 @@ llama_context::llama_context(
                     true, resolved_prefill_micro_batch,
                     &flash_moe_prefill_eval_us, &flash_moe_prefill_eval_tokens,
                     nullptr, nullptr);
-        if (model.flash_moe_prefill_layer_major_enabled()) {
-            const int32_t resolved_prefill_micro_batch =
-                    llama_moe_prefill_micro_batch_is_auto(cparams.moe_prefill_micro_batch) ?
-                            -1 :
-                            (int32_t) cparams.moe_prefill_micro_batch;
-            flash_moe_prefill_runtime = std::make_unique<llama_flash_moe_slot_runtime>(
-                    model, !cparams.no_perf, nullptr,
-                    true, resolved_prefill_micro_batch,
-                    &flash_moe_prefill_eval_us, &flash_moe_prefill_eval_tokens,
-                    nullptr, nullptr);
         }
         flash_moe_cb_eval_downstream = cparams.cb_eval;
         flash_moe_cb_eval_downstream_user_data = cparams.cb_eval_user_data;

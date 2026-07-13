@@ -23,12 +23,10 @@ add_library(llama
             llama-impl.cpp
             llama-io.cpp
             llama-kv-cache.cpp
-#            llama-kv-cache-iswa.cpp  # FIXME
             llama-kv-cache-dsa.cpp
             llama-kv-cache-dsv4.cpp
             llama-memory.cpp
             llama-memory-hybrid.cpp
-#            llama-memory-hybrid-iswa.cpp  # FIXME
             llama-memory-recurrent.cpp
             llama-mmap.cpp
             llama-model-loader.cpp
