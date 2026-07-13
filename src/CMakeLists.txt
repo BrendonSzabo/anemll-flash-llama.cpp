@@ -6,6 +6,8 @@ llama_add_compile_flags()
 
 # llama
 
+file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
+
 add_library(llama
             ../include/llama.h
             llama.cpp
@@ -22,6 +24,8 @@ add_library(llama
             llama-io.cpp
             llama-kv-cache.cpp
             llama-kv-cache-iswa.cpp
+            llama-kv-cache-dsa.cpp
+            llama-kv-cache-dsv4.cpp
             llama-memory.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
@@ -53,15 +57,21 @@ add_library(llama
             models/codeshell.cpp
             models/cogvlm.cpp
             models/cohere2-anemll-iswa.cpp
+            models/cohere2.cpp
+            models/cohere2moe.cpp
             models/command-r.cpp
             models/dbrx.cpp
             models/deci.cpp
             models/deepseek.cpp
             models/deepseek2.cpp
+            models/deepseek2ocr.cpp
+            models/deepseek32.cpp
             models/deepseek4.cpp
             models/delta-net-base.cpp
+            models/dflash.cpp
             models/dots1.cpp
             models/dream.cpp
+            models/eagle3.cpp
             models/ernie4-5-moe.cpp
             models/ernie4-5.cpp
             models/eurobert.cpp
@@ -73,51 +83,70 @@ add_library(llama
             models/gemma-embedding.cpp
             models/gemma.cpp
             models/gemma2-anemll-iswa.cpp
+            models/gemma2.cpp
             models/gemma3.cpp
             models/gemma3n-anemll-iswa.cpp
+            models/gemma3n.cpp
+            models/gemma4-assistant.cpp
             models/gemma4-iswa.cpp
+            models/gemma4.cpp
+            models/glm-dsa.cpp
             models/glm4-moe.cpp
             models/glm4.cpp
             models/gpt2.cpp
             models/gptneox.cpp
             models/granite-hybrid.cpp
+            models/granite-moe.cpp
             models/granite.cpp
             models/grok.cpp
             models/grovemoe.cpp
             models/hunyuan-dense.cpp
             models/hunyuan-moe.cpp
+            models/hunyuan-vl.cpp
             models/internlm2.cpp
             models/jais.cpp
             models/jais2.cpp
             models/jamba.cpp
+            models/jina-bert-v2.cpp
+            models/jina-bert-v3.cpp
             models/kimi-linear.cpp
             models/lfm2.cpp
+            models/lfm2moe.cpp
             models/llada-moe.cpp
             models/llada.cpp
-            models/llama-iswa.cpp
+            models/llama-embed.cpp
             models/llama.cpp
+            models/llama4.cpp
             models/maincoder.cpp
             models/mamba-base.cpp
             models/mamba.cpp
-            models/mimo2-iswa.cpp
+            models/mamba2.cpp
+            models/mellum.cpp
+            models/mimo2.cpp
+            models/minicpm.cpp
             models/minicpm3.cpp
             models/minimax-m2.cpp
             models/mistral3.cpp
+            models/mistral4.cpp
             models/modern-bert.cpp
             models/mpt.cpp
+            models/nemotron-h-moe.cpp
             models/nemotron-h.cpp
             models/nemotron.cpp
             models/neo-bert.cpp
+            models/nomic-bert-moe.cpp
+            models/nomic-bert.cpp
             models/olmo.cpp
             models/olmo2.cpp
             models/olmoe.cpp
-            models/openai-moe-iswa.cpp
+            models/openai-moe.cpp
             models/openelm.cpp
             models/orion.cpp
             models/paddleocr.cpp
-            models/pangu-embedded.cpp
+            models/pangu-embed.cpp
             models/phi2.cpp
             models/phi3.cpp
+            models/phimoe.cpp
             models/plamo.cpp
             models/plamo2.cpp
             models/plamo3.cpp
@@ -131,8 +160,8 @@ add_library(llama
             models/qwen35moe.cpp
             models/qwen3moe.cpp
             models/qwen3next.cpp
-            models/qwen3vl-moe.cpp
             models/qwen3vl.cpp
+            models/qwen3vlmoe.cpp
             models/refact.cpp
             models/rnd1.cpp
             models/rwkv6-base.cpp
@@ -146,9 +175,10 @@ add_library(llama
             models/stablelm.cpp
             models/starcoder.cpp
             models/starcoder2.cpp
-            models/step35-iswa.cpp
-            models/t5-dec.cpp
-            models/t5-enc.cpp
+            models/step35.cpp
+            models/t5.cpp
+            models/t5encoder.cpp
+            models/talkie.cpp
             models/wavtokenizer-dec.cpp
             models/xverse.cpp
             )
