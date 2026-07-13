@@ -126,6 +126,68 @@ __global__ void silu_kernel(
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
          i < n;
          i += (int64_t)gridDim.x * blockDim.x) {
+        const float x = src[i];
+        dst[i] = x / (1.0f + __expf(-x));
+    }
+}
+
+static inline void moe_silu(
+    float * data,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (n <= 0) return;
+    const int block_size = 256;
+    const int grid_size  = (int)((n + block_size - 1) / block_size);
+    silu_kernel<<<grid_size, block_size, 0, stream>>>(data, data, n);
+}
+
+// ---------------------------------------------------------------------------
+// Fused SwiGLU activation: gate * SiLU(gate) * up → for fused gate/up projections.
+//
+// Input: data[0..n_inter-1]       = gate projection
+//        data[n_inter..2*n_inter-1] = up projection
+// Output: data[0..n_inter-1] = SiLU(data[i]) * data[i + n_inter]
+//
+// This operates in-place on the first n_inter elements; the up half
+// (second n_inter elements) is consumed and can be discarded after.
+// ---------------------------------------------------------------------------
+
+__global__ void fused_swiglu_kernel(
+    float * __restrict__ data,
+    int64_t n_inter)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_inter;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const float gate = data[i];
+        const float up   = data[i + n_inter];
+        data[i] = (gate / (1.0f + __expf(-gate))) * up;
+    }
+}
+
+static inline void moe_fused_swiglu(
+    float * data,
+    int64_t n_inter,
+    cudaStream_t stream)
+{
+    if (n_inter <= 0) return;
+    const int block_size = 256;
+    const int grid_size  = (int)((n_inter + block_size - 1) / block_size);
+    fused_swiglu_kernel<<<grid_size, block_size, 0, stream>>>(data, n_inter);
+}
+
+// ---------------------------------------------------------------------------
+// Element-wise SiLU activation (for non-fused gate path).
+// ---------------------------------------------------------------------------
+
+__global__ void silu_kernel(
+    const float * __restrict__ src,
+    float * __restrict__ dst,
+    int64_t n)
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
         float x = src[i];
         dst[i] = x / (1.0f + __expf(-x));
     }
@@ -208,6 +270,37 @@ static inline void moe_gemv_indirect_float(
     moe_gemv_indirect_float_kernel<<<grid_size, block_size, 0, stream>>>(
         w, vec, dst, d_slot_ids, expert_index,
         nrows, ncols, ncols /* stride in elements */);
+}
+
+// ---------------------------------------------------------------------------
+// Element-wise add: dst[i] = src[i] + addend[i]
+// Used by the eval callback to merge captured graph output into the residual.
+// ---------------------------------------------------------------------------
+
+__global__ void add_elementwise_kernel(
+    const float * __restrict__ src,
+    const float * __restrict__ addend,
+    float * __restrict__ dst,
+    int64_t n)
+{
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = src[i] + addend[i];
+    }
+}
+
+static inline void moe_add_elementwise(
+    const float * src,
+    const float * addend,
+    float *       dst,
+    int64_t       n,
+    cudaStream_t  stream)
+{
+    if (n <= 0) return;
+    const int block_size = 256;
+    const int grid_size  = (int)((n + block_size - 1) / block_size);
+    add_elementwise_kernel<<<grid_size, block_size, 0, stream>>>(src, addend, dst, n);
 }
 
 #endif // GGML_USE_CUDA

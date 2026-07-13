@@ -10905,26 +10905,70 @@ llama_context::llama_context(
             moe_cuda_graph_ctx->l1_slot_count = model.flash_moe_slot_bank_l1_size();
             moe_cuda_graph_ctx->n_expert_used = std::max(1, model.moe_n_expert_used());
             moe_cuda_graph_ctx->layers.resize(moe_cuda_graph_ctx->n_layers);
+            moe_cuda_graph_ctx->layer_skip_experts.assign(moe_cuda_graph_ctx->n_layers, false);
+            moe_cuda_graph_ctx->layer_norm_ptrs.assign(moe_cuda_graph_ctx->n_layers, nullptr);
+            moe_cuda_graph_ctx->layer_residual_ptrs.assign(moe_cuda_graph_ctx->n_layers, nullptr);
 
-            // Use the context's first CUDA backend for capture operations.
-            ggml_backend_t capture_backend = nullptr;
-            for (auto & be : backends) {
-                if (be != nullptr) {
-                    capture_backend = be.get();
-                    break;
+            // Build per-layer L1 tensor info from the slot runtime's internal
+            // per-layer state.  The slot runtime fully owns the L1 tensors.
+            std::vector<moe_cuda_layer_l1_info> l1_info(model.layers.size());
+
+            for (size_t il = 0; il < model.layers.size(); ++il) {
+                const auto & state = flash_moe_slot_runtime->layers[il];
+                auto & info = l1_info[il];
+
+                if (!state.two_level_enabled || state.l1_gate_up_tensor == nullptr) {
+                    info.valid = false;
+                    continue;
                 }
+
+                info.valid = true;
+                info.gate_up_data = state.l1_gate_up_tensor->data;
+                info.down_data    = state.l1_down_tensor->data;
+                info.gate_up_nrows = state.l1_gate_up_tensor->ne[0];
+                info.gate_up_ncols = state.l1_gate_up_tensor->ne[1];
+                info.down_nrows    = state.l1_down_tensor->ne[0];
+                info.down_ncols    = state.l1_down_tensor->ne[1];
+                info.gate_up_slot_stride = state.l1_gate_up_tensor->nb[1];
+                info.down_slot_stride    = state.l1_down_tensor->nb[1];
+                info.weight_type = state.l1_gate_up_tensor->type;
+                info.l1_slot_count = state.l1_n_slots;
+
+                // Determine the CUDA device for this layer.
+                // Query the L1 tensor's device via cudaPointerGetAttributes,
+                // which returns the actual CUDA device index where the tensor
+                // memory resides. This is reliable for CUDA 10.2+.
+                int device_id = 0;
+#ifdef GGML_USE_CUDA
+                if (state.l1_gate_up_tensor && state.l1_gate_up_tensor->data) {
+                    cudaPointerAttributes attrs;
+                    cudaError_t cerr = cudaPointerGetAttributes(&attrs, state.l1_gate_up_tensor->data);
+                    if (cerr == cudaSuccess) {
+#if CUDART_VERSION >= 10020
+                        // CUDA 10.2+ unified attributes
+                        device_id = (attrs.type == cudaMemoryTypeDevice) ? (int)attrs.device : 0;
+#else
+                        // Older CUDA: attrs.device is always valid for device memory
+                        device_id = (int)attrs.device;
+#endif
+                    }
+                }
+#endif
+                info.device_id = device_id;
             }
 
             bool ok = llama_moe_cuda_graph_capture(
                 *moe_cuda_graph_ctx,
-                model,
-                capture_backend,
-                0); // device_id = 0 for single-GPU
+                l1_info);
 
             if (!ok) {
                 LLAMA_LOG_WARN("%s: Flash-MoE CUDA graph capture failed; "
                     "falling back to per-kernel dispatch\n", __func__);
                 moe_cuda_graph_ctx.reset();
+            } else {
+                moe_cuda_graph_callback_handles_replay = true;
+                LLAMA_LOG_INFO("%s: Flash-MoE CUDA graph capture and callback "
+                    "replay enabled\n", __func__);
             }
         }
 #endif
@@ -12993,7 +13037,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
             // TODO(full): modify the ggml graph builder to skip expert nodes
             // when moe_cuda_graphs is active, so Phase 1 only computes dense
             // ops + router, and Phase 2 replays the pre-captured expert graphs.
-            if (moe_cuda_graph_ctx && moe_cuda_graph_ctx->is_active()) {
+            //
+            // When the eval callback handles replay (callback_handles_replay=true),
+            // this Phase 2 loop is disabled to avoid double replay.
+            if (moe_cuda_graph_ctx && moe_cuda_graph_ctx->is_active() &&
+                !moe_cuda_graph_callback_handles_replay) {
                 synchronize(); // ensure Phase 1 (dense + router) is complete
 
                 for (size_t il = 0; il < moe_cuda_graph_ctx->n_layers; ++il) {
@@ -13508,6 +13556,13 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.samplers    =*/ sampling.samplers,
         /*.flash_moe_slot_runtime =*/ runtime,
+        // skip_experts is a foundation for Phase 1/Phase 2 split:
+        // when true, build_lora_mm_id returns zeros and the captured
+        // CUDA graph computes the real expert outputs in Phase 2.
+        // Currently disabled -- the captured graph outputs are not
+        // yet merged into the ggml residual stream (requires deeper
+        // scheduler integration). Set via env var for testing.
+        /*.skip_experts =*/ false,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
@@ -13520,13 +13575,130 @@ bool llama_context::flash_moe_eval_cb(ggml_tensor * t, bool ask) {
         flash_moe_cb_eval_downstream(t, ask, flash_moe_cb_eval_downstream_user_data) : false;
 
     if (ask) {
+#ifdef GGML_USE_CUDA
+        // CUDA Graph merge: intercept expert tensors and replay captured graph.
+        if (moe_cuda_graph_ctx && moe_cuda_graph_ctx->is_active()) {
+            const char * name = ggml_get_name(t);
+            int layer = -1;
+
+            // --- Case A: end of layer — copy captured graph output ---
+            if (name && sscanf(name, "ffn_moe_out-%d", &layer) == 1 &&
+                layer >= 0 && (size_t)layer < moe_cuda_graph_ctx->n_layers &&
+                moe_cuda_graph_ctx->layers[layer].is_active()) {
+
+                auto & ls = moe_cuda_graph_ctx->layers[layer];
+                ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                cudaStream_t cs = (cudaStream_t)(be ? ggml_backend_cuda_get_stream(be) : nullptr);
+                if (cs && ls.d_stable_output) {
+                    size_t t_bytes = (size_t)ggml_nbytes(t);
+                    if (t_bytes > ls.stable_output_bytes) t_bytes = ls.stable_output_bytes;
+                    cudaMemcpyAsync(t->data, ls.d_stable_output, t_bytes,
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
+                return false;
+            }
+
+            // --- Case B: first expert tensor of layer — replay captured graph ---
+            if (name && sscanf(name, "ffn_moe_gate_up-%d", &layer) == 1 &&
+                layer >= 0 && (size_t)layer < moe_cuda_graph_ctx->n_layers &&
+                moe_cuda_graph_ctx->layers[layer].is_active()) {
+
+                // If this layer is already in skip mode, just skip.
+                if (moe_cuda_graph_ctx->layer_skip_experts[layer]) {
+                    return false;
+                }
+
+                // First expert tensor: replay captured graph.
+                auto & ls = moe_cuda_graph_ctx->layers[layer];
+                const void * nd = (layer < (int)moe_cuda_graph_ctx->layer_norm_ptrs.size())
+                    ? moe_cuda_graph_ctx->layer_norm_ptrs[layer] : nullptr;
+                const void * rd = (layer < (int)moe_cuda_graph_ctx->layer_residual_ptrs.size())
+                    ? moe_cuda_graph_ctx->layer_residual_ptrs[layer] : nullptr;
+
+                ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                cudaStream_t cs = (cudaStream_t)(be ? ggml_backend_cuda_get_stream(be) : nullptr);
+
+                if (cs && nd && rd) {
+                    // Queue operations on scheduler stream (in order):
+                    cudaMemcpyAsync(ls.d_stable_input, nd, ls.stable_input_bytes,
+                                    cudaMemcpyDeviceToDevice, cs);
+                    cudaMemcpyAsync(ls.d_stable_residual, rd, ls.stable_residual_bytes,
+                                    cudaMemcpyDeviceToDevice, cs);
+                    cudaGraphLaunch(ls.instance, cs);
+
+                    // Mark this layer's experts as handled by captured graph.
+                    moe_cuda_graph_ctx->layer_skip_experts[layer] = true;
+                    LLAMA_LOG_DEBUG("%s: captured graph replayed for layer %d\n",
+                        __func__, layer);
+                }
+                return false; // skip ggml computation for gate_up
+            }
+
+            // --- Case C: downstream expert tensors in skip mode — zero and skip ---
+            if (name) {
+                int sl = -1;
+                bool is_exp = (sscanf(name, "ffn_moe_down-%d",     &sl) == 1) ||
+                              (sscanf(name, "ffn_moe_gate-%d",    &sl) == 1) ||
+                              (sscanf(name, "ffn_moe_up-%d",      &sl) == 1) ||
+                              (sscanf(name, "ffn_moe_weighted-%d",&sl) == 1) ||
+                              (sscanf(name, "ffn_moe_summed-%d",  &sl) == 1);
+                if (is_exp && sl >= 0 && (size_t)sl < moe_cuda_graph_ctx->n_layers &&
+                    moe_cuda_graph_ctx->layer_skip_experts[sl]) {
+                    // Zero the data buffer so downstream ops see valid data
+                    // (the captured graph's output will be used at ffn_moe_out).
+                    ggml_backend_t zbe = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    cudaStream_t zs = (cudaStream_t)(zbe ? ggml_backend_cuda_get_stream(zbe) : nullptr);
+                    if (zs) {
+                        cudaMemsetAsync(t->data, 0, (size_t)ggml_nbytes(t), zs);
+                    }
+                    return false;
+                }
+            }
+
+            // --- Case D: start of new layer — clear skip flag for previous ---
+            if (name) {
+                int nl = -1;
+                if (sscanf(name, "norm-%d", &nl) == 1 &&
+                    nl >= 0 && (size_t)nl < moe_cuda_graph_ctx->n_layers) {
+                    if (nl > 0) moe_cuda_graph_ctx->layer_skip_experts[nl - 1] = false;
+                    moe_cuda_graph_ctx->layer_skip_experts[nl] = false;
+                }
+                if (sscanf(name, "ffn_norm-%d", &nl) == 1 &&
+                    nl >= 0 && (size_t)nl < moe_cuda_graph_ctx->n_layers) {
+                    if (nl > 0) moe_cuda_graph_ctx->layer_skip_experts[nl - 1] = false;
+                    moe_cuda_graph_ctx->layer_skip_experts[nl] = false;
+                }
+            }
+        }
+#endif
         return internal_need || downstream_need;
     }
 
+    // --- ask=false ---
     bool ok = true;
     if (internal_need) {
         ok = flash_moe_active_runtime->handle_tensor(t);
     }
+
+#ifdef GGML_USE_CUDA
+    // Track FFN norm output and residual (ffn_inp) data pointers.
+    if (moe_cuda_graph_ctx && moe_cuda_graph_ctx->is_active()) {
+        const char * name = ggml_get_name(t);
+        if (name) {
+            int layer;
+            if (sscanf(name, "ffn_norm-%d", &layer) == 1 &&
+                layer >= 0 && (size_t)layer < moe_cuda_graph_ctx->n_layers) {
+                moe_cuda_graph_ctx->layer_norm_ptrs[layer] = t->data;
+                // The norm's src[0] is the hidden state before the FFN norm
+                // (ffn_inp), which is needed for the residual add.
+                if (t->src[0] && t->src[0]->data) {
+                    moe_cuda_graph_ctx->layer_residual_ptrs[layer] = t->src[0]->data;
+                }
+            }
+        }
+    }
+#endif
+
     if (flash_moe_cb_eval_downstream) {
         ok = ok && flash_moe_cb_eval_downstream(t, ask, flash_moe_cb_eval_downstream_user_data);
     }

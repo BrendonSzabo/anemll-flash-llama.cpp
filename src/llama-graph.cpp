@@ -1001,6 +1001,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     flash_moe_slot_runtime(params.flash_moe_slot_runtime),
+    skip_experts     (params.skip_experts),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1056,6 +1057,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids) const {
+    if (skip_experts) {
+        // When skip_experts is active (CUDA graph capture handles experts),
+        // return a zero tensor with the shape that ggml_mul_mat_id would produce.
+        // This preserves the graph shape contract so downstream view/scaling ops work.
+        const int64_t ne[4] = { w->ne[1], ids->ne[0], cur->ne[2], 1 };
+        ggml_tensor * zero = ggml_new_tensor(ctx0, GGML_TYPE_F32, 4, ne);
+        ggml_set_name(zero, "moe_skip_experts_zero");
+        return zero;
+    }
     if (ids->ne[1] != cur->ne[2]) {
         LLAMA_LOG_ERROR("%s: ids=%s {%lld,%lld,%lld,%lld} cur=%s {%lld,%lld,%lld,%lld}\n",
                 __func__,

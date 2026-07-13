@@ -30,6 +30,7 @@ struct moe_cuda_layer_l1_info {
     size_t down_slot_stride    = 0; // stride bytes for down tensor
 
     ggml_type weight_type = GGML_TYPE_F16; // quantization type of L1 tensors
+    int32_t   l1_slot_count = 0; // L1 slot count for this layer
 
     int device_id = 0; // CUDA device for this layer
     bool valid   = false; // true if all required pointers are non-null
@@ -48,6 +49,16 @@ struct llama_moe_cuda_graph_layer {
     int64_t inter_dim    = 0;
     int32_t l1_slot_count = 0;
     int32_t n_expert_used = 0;
+
+    // Stable I/O buffers whose device pointers never change.
+    // The captured graph reads/writes these addresses; the host
+    // copies data into/out of them before/after cudaGraphLaunch.
+    float * d_stable_input  = nullptr; // FFN normed hidden state (ncols elements)
+    float * d_stable_output = nullptr; // final output: residual_in + expert_out (hidden_dim)
+    float * d_stable_residual = nullptr; // hidden state BEFORE FFN norm (residual_in)
+    size_t  stable_input_bytes  = 0;
+    size_t  stable_output_bytes = 0;
+    size_t  stable_residual_bytes = 0;
 
     // Reason capture was not attempted or failed, for diagnostics.
     std::string     status;
@@ -69,6 +80,18 @@ struct llama_moe_cuda_graph_context {
     // Graph kernels read from this buffer during Phase 2 replay.
     // Size: n_layers × n_expert_used entries of int32_t.
     int32_t * d_active_slots = nullptr;
+
+    // Per-layer flags used during eval callback to skip downstream
+    // expert-path tensors after the captured graph has been replayed.
+    std::vector<bool> layer_skip_experts;
+
+    // Data pointers of FFN norm output tensors per layer.
+    // Populated during the eval callback's ask=false phase.
+    std::vector<const void *> layer_norm_ptrs;
+
+    // Data pointers of residual input tensors (ffn_inp = hidden state before
+    // FFN norm) per layer. Populated from ffn_norm tensor's src[0].
+    std::vector<const void *> layer_residual_ptrs;
 
     size_t active_slots_offset(int layer) const {
         return (size_t)layer * (size_t)n_expert_used;
@@ -99,6 +122,28 @@ bool llama_moe_cuda_graph_launch(
     llama_moe_cuda_graph_context & ctx,
     int                            layer,
     const int32_t                * slot_ids);
+
+// Variant that launches on an arbitrary stream (used by the eval callback).
+bool llama_moe_cuda_graph_launch_on_stream(
+    llama_moe_cuda_graph_context & ctx,
+    int                            layer,
+    const int32_t                * slot_ids,
+    cudaStream_t                   stream);
+
+// Replay the captured graph for a layer and copy its stable output into
+// a ggml tensor's data buffer. Called from the eval callback during
+// ask=true to replace ggml expert computation.
+// input_tensor provides the FFN normed hidden state (copied to d_stable_input).
+// dst_tensor receives the accumulated expert output (from d_stable_output).
+// All operations are queued on the given stream (must be the scheduler's stream).
+// Returns true if the graph was replayed and output was copied.
+bool llama_moe_cuda_graph_replay_and_copy(
+    llama_moe_cuda_graph_context & ctx,
+    int                            layer,
+    struct ggml_tensor           * input_tensor,
+    struct ggml_tensor           * dst_tensor,
+    const int32_t                * slot_ids,
+    cudaStream_t                   stream);
 
 // Free all CUDA graph resources and the d_active_slots buffer.
 void llama_moe_cuda_graph_destroy(

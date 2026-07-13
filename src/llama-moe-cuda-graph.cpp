@@ -27,6 +27,13 @@
 #define LLAMA_LOG_ERROR(...) std::fprintf(stderr, __VA_ARGS__)
 #endif
 
+// Forward declaration for kernel defined below.
+__global__ void accumulate_expert_outputs_kernel(
+    const float * __restrict__ expert_buf,
+    float * __restrict__ output,
+    int64_t nrows,
+    int n_expert_used);
+
 // ---------------------------------------------------------------------------
 // Capture one layer with real expert GEMV kernel launches.
 //
@@ -64,6 +71,13 @@ static bool capture_layer_graph(
     layer_state.inter_dim     = l1_info.gate_up_nrows; // intermediate = gate_up output dim
     layer_state.l1_slot_count = l1_info.l1_slot_count;
     layer_state.n_expert_used = n_expert_used;
+
+    // Compute fused gate_up dimensions.
+    // gate_up produces 2 * inter_dim elements (gate + up fused).
+    // After SwiGLU activation: SiLU(gate) * up → inter_dim elements.
+    const int64_t gate_up_total = l1_info.gate_up_nrows; // total fused output per expert
+    const int64_t gate_up_inter = gate_up_total / 2;      // intermediate dim = gate_up_total/2
+    const int64_t down_output   = l1_info.down_nrows;      // hidden dim
 
     // ------------------------------------------------------------------
     // 1. Create a dedicated stream for this layer (on the correct device)
@@ -110,6 +124,49 @@ static bool capture_layer_graph(
     cudaMemsetAsync(d_down_buf, 0, down_buf_size, layer_state.stream);
 
     // ------------------------------------------------------------------
+    // 2b. Allocate stable I/O buffers whose addresses never change.
+    //     These are NOT freed after capture; they belong to the layer.
+    // ------------------------------------------------------------------
+    layer_state.stable_input_bytes = (size_t)l1_info.gate_up_ncols * sizeof(float);
+    layer_state.stable_output_bytes = (size_t)down_output * sizeof(float);
+
+    err = cudaMalloc(&layer_state.d_stable_input, layer_state.stable_input_bytes);
+    if (err != cudaSuccess) {
+        layer_state.status = "cudaMalloc(stable_input) failed";
+        cudaFree(d_gate_up_buf); cudaFree(d_down_buf);
+        cudaStreamDestroy(layer_state.stream);
+        layer_state.stream = nullptr;
+        return false;
+    }
+    cudaMemsetAsync(layer_state.d_stable_input, 0, layer_state.stable_input_bytes, layer_state.stream);
+
+    err = cudaMalloc(&layer_state.d_stable_output, layer_state.stable_output_bytes);
+    if (err != cudaSuccess) {
+        layer_state.status = "cudaMalloc(stable_output) failed";
+        cudaFree(layer_state.d_stable_input);
+        cudaFree(d_gate_up_buf); cudaFree(d_down_buf);
+        cudaStreamDestroy(layer_state.stream);
+        layer_state.stream = nullptr;
+        return false;
+    }
+    cudaMemsetAsync(layer_state.d_stable_output, 0, layer_state.stable_output_bytes, layer_state.stream);
+
+    // Allocate stable residual buffer: holds the hidden state BEFORE the FFN
+    // (same size as output = hidden_dim floats).
+    layer_state.stable_residual_bytes = layer_state.stable_output_bytes;
+    err = cudaMalloc(&layer_state.d_stable_residual, layer_state.stable_residual_bytes);
+    if (err != cudaSuccess) {
+        layer_state.status = "cudaMalloc(stable_residual) failed";
+        cudaFree(layer_state.d_stable_input);
+        cudaFree(layer_state.d_stable_output);
+        cudaFree(d_gate_up_buf); cudaFree(d_down_buf);
+        cudaStreamDestroy(layer_state.stream);
+        layer_state.stream = nullptr;
+        return false;
+    }
+    cudaMemsetAsync(layer_state.d_stable_residual, 0, layer_state.stable_residual_bytes, layer_state.stream);
+
+    // ------------------------------------------------------------------
     // 3. Begin capture
     // ------------------------------------------------------------------
     err = cudaStreamBeginCapture(layer_state.stream, cudaStreamCaptureModeRelaxed);
@@ -144,102 +201,62 @@ static bool capture_layer_graph(
     // (slot_id=0) to ensure kernels execute with valid data during
     // capture, producing a valid graph.
 
-    // The input vector pointer (vec) must also be valid at capture
-    // time. We use a zero-filled buffer for capture; at replay time
-    // the same pointer must point to the actual hidden states.
-
-    // Allocate a zeroed dummy input vector for capture purposes.
-    const size_t vec_size = (size_t)l1_info.gate_up_ncols * sizeof(float); // hidden dim
-    float * d_dummy_vec = nullptr;
-    err = cudaMalloc(&d_dummy_vec, vec_size);
-    if (err != cudaSuccess) {
-        layer_state.status = "cudaMalloc(dummy_vec) failed";
-        cudaStreamEndCapture(layer_state.stream, &layer_state.graph);
-        if (layer_state.graph) cudaGraphDestroy(layer_state.graph);
-        layer_state.graph = nullptr;
-        cudaFree(d_gate_up_buf);
-        cudaFree(d_down_buf);
-        cudaStreamDestroy(layer_state.stream);
-        layer_state.stream = nullptr;
-        return false;
-    }
-    cudaMemsetAsync(d_dummy_vec, 0, vec_size, layer_state.stream);
-
-    // Allocate output buffer for the down result (accumulated expert output).
-    const size_t out_buf_size = (size_t)l1_info.down_nrows * sizeof(float);
-    float * d_out_buf = nullptr;
-    err = cudaMalloc(&d_out_buf, out_buf_size);
-    if (err != cudaSuccess) {
-        layer_state.status = "cudaMalloc(out_buf) failed";
-        cudaFree(d_dummy_vec);
-        cudaStreamEndCapture(layer_state.stream, &layer_state.graph);
-        if (layer_state.graph) cudaGraphDestroy(layer_state.graph);
-        layer_state.graph = nullptr;
-        cudaFree(d_gate_up_buf);
-        cudaFree(d_down_buf);
-        cudaStreamDestroy(layer_state.stream);
-        layer_state.stream = nullptr;
-        return false;
-    }
-    cudaMemsetAsync(d_out_buf, 0, out_buf_size, layer_state.stream);
+    // The FFN normed hidden state must be copied to d_stable_input before
+    // cudaGraphLaunch. The stable output buffer is written by the captured
+    // graph and must be copied back to the ggml residual after launch.
+    // (TODO: implement H2D/D2H copies in llama_moe_cuda_graph_launch)
 
     // --- Expert loop: launch kernels for each active expert ---
+    // Uses d_stable_input (stable address) and d_stable_output (stable address).
     for (int e = 0; e < n_expert_used; ++e) {
-        // Step A: gate_up GEMV with slot indirection
-        // Output: d_gate_up_buf[e * gate_up_nrows]
+        float * expert_gate_up = d_gate_up_buf + (int64_t)e * gate_up_total;
+
+        // Step A: gate_up GEMV with slot indirection.
         moe_gemv_indirect_quantized(
             l1_info.gate_up_data,
-            d_dummy_vec,
-            d_gate_up_buf + (int64_t)e * l1_info.gate_up_nrows,
-            nullptr, // d_active_slots will be set by the outer function
+            layer_state.d_stable_input,  // stable input buffer
+            expert_gate_up,
+            layer_slot_ids,
             e,
-            l1_info.gate_up_nrows,
+            gate_up_total,
             l1_info.gate_up_ncols,
             l1_info.gate_up_slot_stride,
             layer_state.stream);
 
-        // Step B: Fused SiLU activation in-place on the gate_up buffer.
-        // The gate_up output has 2 * inter_dim elements. We apply SiLU
-        // to the first inter_dim, then element-wise multiply by the
-        // second inter_dim (the "up" projection output), storing the
-        // result in the first inter_dim positions.
-        // This is a simplification: for full correctness we need the
-        // actual fused kernel. For now, just apply SiLU in-place over
-        // the entire buffer as a placeholder activation.
-        int64_t gate_up_len = (int64_t)l1_info.gate_up_nrows;
-        moe_silu(d_gate_up_buf + (int64_t)e * gate_up_len, gate_up_len, layer_state.stream);
+        // Step B: Fused SwiGLU activation.
+        moe_fused_swiglu(expert_gate_up, gate_up_inter, layer_state.stream);
 
-        // Step C: down GEMV with slot indirection
-        // Output: d_down_buf[e * down_nrows]
+        // Step C: down GEMV with slot indirection.
         moe_gemv_indirect_quantized(
             l1_info.down_data,
-            d_gate_up_buf + (int64_t)e * l1_info.gate_up_nrows,
-            d_down_buf + (int64_t)e * l1_info.down_nrows,
-            nullptr,
+            expert_gate_up,
+            d_down_buf + (int64_t)e * down_output,
+            layer_slot_ids,
             e,
-            l1_info.down_nrows,
-            l1_info.down_ncols,
+            down_output,
+            gate_up_inter,
             l1_info.down_slot_stride,
             layer_state.stream);
-
-        // Note: d_active_slots is passed as nullptr during capture.
-        // The outer function patches d_active_slots into the kernel
-        // arguments after capture using cudaGraphExecSetKernelNodeParams.
-        // For now, we rely on the fact that the d_active_slots pointer
-        // is valid (allocated before capture) and will be set correctly
-        // at replay time.
     }
 
-    // Step D: Accumulate all expert outputs.
-    // Sum d_down_buf[e * down_nrows] for e=0..n_expert_used-1 into d_out_buf.
-    // Launch one block per output element.
+    // Step D: Accumulate all expert outputs into stable output buffer.
     {
         const int block_size = 256;
-        const int grid_size = (int)((l1_info.down_nrows + block_size - 1) / block_size);
+        const int grid_size = (int)((down_output + block_size - 1) / block_size);
         accumulate_expert_outputs_kernel<<<grid_size, block_size, 0, layer_state.stream>>>(
-            d_down_buf, d_out_buf,
-            l1_info.down_nrows, n_expert_used);
+            d_down_buf, layer_state.d_stable_output,
+            down_output, n_expert_used);
     }
+
+    // Step E: Residual add: d_stable_output = d_stable_residual + d_stable_output.
+    // This makes the captured graph output the final hidden state after the FFN,
+    // so the callback can directly copy it into the ggml tensor.
+    moe_add_elementwise(
+        layer_state.d_stable_residual,  // src: original hidden before FFN
+        layer_state.d_stable_output,    // addend: accumulated expert output
+        layer_state.d_stable_output,    // dst: final hidden after FFN
+        down_output,                    // n: hidden dim
+        layer_state.stream);
 
     // ------------------------------------------------------------------
     // 5. End capture
@@ -252,18 +269,16 @@ static bool capture_layer_graph(
         layer_state.graph = nullptr;
         cudaFree(d_gate_up_buf);
         cudaFree(d_down_buf);
-        cudaFree(d_dummy_vec);
-        cudaFree(d_out_buf);
         cudaStreamDestroy(layer_state.stream);
         layer_state.stream = nullptr;
         return false;
     }
 
-    // Free capture-only allocations — the graph records operations, not memory.
+    // Free per-expert staging buffers (the graph records operations, not allocations).
     cudaFree(d_gate_up_buf);
     cudaFree(d_down_buf);
-    cudaFree(d_dummy_vec);
-    cudaFree(d_out_buf);
+    // NOTE: d_stable_input and d_stable_output are NOT freed —
+    // they are owned by layer_state and live as long as the graph.
 
     // ------------------------------------------------------------------
     // 6. Instantiate the executable graph
@@ -438,6 +453,97 @@ bool llama_moe_cuda_graph_launch(
     return true;
 }
 
+bool llama_moe_cuda_graph_launch_on_stream(
+    llama_moe_cuda_graph_context & ctx,
+    int                            layer,
+    const int32_t                * slot_ids,
+    cudaStream_t                   stream)
+{
+    if (layer < 0 || (size_t)layer >= ctx.n_layers) {
+        return false;
+    }
+
+    auto & ls = ctx.layers[layer];
+    if (!ls.is_active()) {
+        return false;
+    }
+
+    // Copy slot IDs to device buffer for this layer.
+    if (slot_ids != nullptr && ctx.d_active_slots != nullptr) {
+        size_t off   = ctx.active_slots_offset(layer);
+        size_t bytes = (size_t)ctx.n_expert_used * sizeof(int32_t);
+        cudaError_t err = cudaMemcpyAsync(
+            ctx.d_active_slots + off,
+            slot_ids,
+            bytes,
+            cudaMemcpyHostToDevice,
+            stream);
+        if (err != cudaSuccess) {
+            return false;
+        }
+    }
+
+    // Replay the captured graph on the given stream.
+    cudaError_t err = cudaGraphLaunch(ls.instance, stream);
+    if (err != cudaSuccess) {
+        return false;
+    }
+
+    return true;
+}
+
+bool llama_moe_cuda_graph_replay_and_copy(
+    llama_moe_cuda_graph_context & ctx,
+    int                            layer,
+    ggml_tensor                  * input_tensor,
+    ggml_tensor                  * dst_tensor,
+    const int32_t                * slot_ids,
+    cudaStream_t                   stream)
+{
+    if (layer < 0 || (size_t)layer >= ctx.n_layers) {
+        return false;
+    }
+    auto & ls = ctx.layers[layer];
+    if (!ls.is_active() || dst_tensor == nullptr) {
+        return false;
+    }
+
+    // All operations are queued on the same stream in order,
+    // ensuring correct data dependencies.
+
+    // 1. Copy input tensor (FFN normed hidden state) to d_stable_input.
+    if (input_tensor != nullptr && ls.d_stable_input != nullptr) {
+        size_t in_bytes = (size_t)ggml_nbytes(input_tensor);
+        if (in_bytes > ls.stable_input_bytes) {
+            in_bytes = ls.stable_input_bytes;
+        }
+        cudaMemcpyAsync(ls.d_stable_input, input_tensor->data, in_bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+
+    // 2. Copy slot IDs to device buffer.
+    if (slot_ids != nullptr && ctx.d_active_slots != nullptr) {
+        size_t off   = ctx.active_slots_offset(layer);
+        size_t sb    = (size_t)ctx.n_expert_used * sizeof(int32_t);
+        cudaMemcpyAsync(ctx.d_active_slots + off, slot_ids, sb,
+                        cudaMemcpyHostToDevice, stream);
+    }
+
+    // 3. Replay the captured graph (reads d_stable_input + d_active_slots,
+    //    writes d_stable_output).
+    cudaGraphLaunch(ls.instance, stream);
+
+    // 4. Copy captured output to dst tensor data.
+    size_t out_bytes = (size_t)ggml_nbytes(dst_tensor);
+    if (out_bytes > ls.stable_output_bytes) {
+        out_bytes = ls.stable_output_bytes;
+    }
+    cudaMemcpyAsync(dst_tensor->data, ls.d_stable_output, out_bytes,
+                    cudaMemcpyDeviceToDevice, stream);
+
+    return true;
+}
+
 void llama_moe_cuda_graph_destroy(
     llama_moe_cuda_graph_context & ctx)
 {
@@ -454,6 +560,18 @@ void llama_moe_cuda_graph_destroy(
             cudaStreamSynchronize(ls.stream);
             cudaStreamDestroy(ls.stream);
             ls.stream = nullptr;
+        }
+        if (ls.d_stable_input != nullptr) {
+            cudaFree(ls.d_stable_input);
+            ls.d_stable_input = nullptr;
+        }
+        if (ls.d_stable_output != nullptr) {
+            cudaFree(ls.d_stable_output);
+            ls.d_stable_output = nullptr;
+        }
+        if (ls.d_stable_residual != nullptr) {
+            cudaFree(ls.d_stable_residual);
+            ls.d_stable_residual = nullptr;
         }
         ls.captured = false;
     }

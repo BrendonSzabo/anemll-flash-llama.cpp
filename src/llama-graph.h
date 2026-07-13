@@ -588,6 +588,8 @@ struct llm_graph_params {
     std::map<llama_seq_id, llama_sampler *> samplers;
     llm_flash_moe_slot_runtime_i * flash_moe_slot_runtime = nullptr;
 
+    bool skip_experts = false; // if true, build_lora_mm_id returns zero tensors
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -799,6 +801,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     llm_flash_moe_slot_runtime_i * flash_moe_slot_runtime;
+
+    bool skip_experts; // from llm_graph_params
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

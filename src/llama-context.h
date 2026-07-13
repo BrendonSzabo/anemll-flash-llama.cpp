@@ -346,6 +346,7 @@ private:
     std::unique_ptr<llama_flash_moe_slot_runtime> flash_moe_slot_runtime;
 #ifdef GGML_USE_CUDA
     std::unique_ptr<llama_moe_cuda_graph_context> moe_cuda_graph_ctx;
+    bool moe_cuda_graph_callback_handles_replay = false; // set true when callback intercepts
 #endif
     std::unique_ptr<llm_flash_moe_slot_runtime_i> flash_moe_prefill_runtime;
     mutable llm_flash_moe_slot_runtime_i * flash_moe_active_runtime = nullptr;
