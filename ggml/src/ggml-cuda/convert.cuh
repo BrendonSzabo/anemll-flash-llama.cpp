@@ -16,6 +16,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
 
+void iq4_nl_to_q8_0_cuda(const void * vx, void * vy, const int64_t k, cudaStream_t stream);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>

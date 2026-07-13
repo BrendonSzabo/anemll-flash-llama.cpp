@@ -30,6 +30,7 @@ add_library(llama
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
+            llama-moe-cuda-graph.cpp
             llama-quant.cpp
             llama-sampler.cpp
             llama-vocab.cpp
@@ -57,6 +58,7 @@ add_library(llama
             models/deci.cpp
             models/deepseek.cpp
             models/deepseek2.cpp
+            models/deepseek4.cpp
             models/delta-net-base.cpp
             models/dots1.cpp
             models/dream.cpp

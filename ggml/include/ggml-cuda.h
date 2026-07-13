@@ -33,6 +33,16 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 
+GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
+
+// CUDA-only: fused IQ4_NL → Q8_0 repack on GPU. Reads IQ4_NL from src_tensor at byte offset
+// src_offset, writes Q8_0 to dst_tensor at dst_offset. Tensors must be on CUDA backend.
+GGML_BACKEND_API void ggml_backend_cuda_iq4_nl_to_q8_0(
+    ggml_backend_t backend,
+    ggml_tensor * src_tensor, size_t src_offset,
+    ggml_tensor * dst_tensor, size_t dst_offset,
+    int64_t ne0);
+
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);

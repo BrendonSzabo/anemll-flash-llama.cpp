@@ -433,6 +433,58 @@ static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_
     }
 }
 
+// Fused IQ4_NL → Q8_0 repack kernel.
+// Each block processes one block_iq4_nl (32 values, 18 bytes) and writes one block_q8_0 (32 values, 34 bytes).
+// No intermediate f32 buffer — output goes directly into the Q8_0 block format.
+// Launch: <<<(k / QK4_NL), 32, 0, stream>>>
+static __global__ void iq4_nl_to_q8_0(
+    const void * __restrict__ vx,
+    void * __restrict__ vy,
+    const int64_t k) {
+
+    const int64_t ib = blockIdx.x;
+    if (ib * QK4_NL >= k) {
+        return;
+    }
+
+    const block_iq4_nl * x = (const block_iq4_nl *)vx;
+    block_q8_0 * y = (block_q8_0 *)vy;
+
+    const int tid = threadIdx.x; // 0..31
+
+    // Dequant IQ4_NL: 32 values packed as nibbles in qs[16]
+    // value[i] = d * kvalues_iq4nl[ nibble ]
+    const uint8_t * qs = x[ib].qs;
+    const int byte_idx = tid / 2;
+    const int nibble_shift = (tid & 1) ? 4 : 0;
+    const int lut_idx = (qs[byte_idx] >> nibble_shift) & 0xf;
+
+    const float d_iq4 = __half2float(x[ib].d);
+    const float val = d_iq4 * (float)kvalues_iq4nl[lut_idx];
+
+    // Warp reduce to find max absolute value across all 32 threads
+    const float abs_val = fabsf(val);
+    const float amax = warp_reduce_max<32>(abs_val);
+
+    // Q8_0 quantization: d = amax / 127, q = round(xi / d)
+    const float d_q8 = amax / 127.0f;
+    const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(val / d_q8);
+
+    // Thread 0 writes the block scale (fp16)
+    if (tid == 0) {
+        y[ib].d = __float2half(d_q8);
+    }
+
+    // Each thread writes its quantized value
+    y[ib].qs[tid] = q;
+}
+
+// Host launch wrapper for iq4_nl_to_q8_0 kernel
+void iq4_nl_to_q8_0_cuda(const void * vx, void * vy, const int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK4_NL;
+    iq4_nl_to_q8_0<<<(unsigned int)nb, 32, 0, stream>>>(vx, vy, k);
+}
+
 template<typename dst_t>
 static __global__ void dequantize_block_iq4_nl(const void * __restrict__ vx, dst_t * __restrict__ yy) {
 
@@ -617,6 +669,11 @@ static void dequantize_row_mxfp4_cuda(const void * vx, dst_t * y, const int64_t 
     dequantize_block_mxfp4<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+template<typename dst_t>
+static void dequantize_row_f8_e4m3_b128_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    dequantize_block_cont_cuda<QK_F8_E4M3_B128, QR_F8_E4M3_B128, dequantize_f8_e4m3_b128>(vx, y, k, stream);
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
@@ -715,6 +772,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
+        case GGML_TYPE_F8_E4M3_B128:
+            return dequantize_row_f8_e4m3_b128_cuda;
         case GGML_TYPE_F32:
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_BF16:
@@ -766,6 +825,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
             return dequantize_row_mxfp4_cuda;
+        case GGML_TYPE_F8_E4M3_B128:
+            return dequantize_row_f8_e4m3_b128_cuda;
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
         case GGML_TYPE_BF16:
@@ -789,6 +850,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_F8_E4M3_B128:
+            return dequantize_block_cuda<QK_F8_E4M3_B128, QR_F8_E4M3_B128, dequantize_f8_e4m3_b128>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
@@ -810,6 +873,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_F8_E4M3_B128:
+            return dequantize_block_cuda<QK_F8_E4M3_B128, QR_F8_E4M3_B128, dequantize_f8_e4m3_b128>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
         default:
@@ -831,6 +896,8 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_F8_E4M3_B128:
+            return dequantize_block_cuda<QK_F8_E4M3_B128, QR_F8_E4M3_B128, dequantize_f8_e4m3_b128>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:
